@@ -249,7 +249,9 @@ impl ExperimentConfig {
     fn negatives_per_label(&self) -> usize {
         self.max_negatives_per_label.unwrap_or(match self.dataset {
             DatasetName::Npclassifier => 4_096,
-            DatasetName::Classyfire => 256,
+            // ChEBI's single head holds thousands of labels, like ClassyFire's
+            // large heads, so use the same lower per-bucket cap.
+            DatasetName::Classyfire | DatasetName::Chebi => 256,
         })
     }
 
@@ -416,10 +418,10 @@ pub enum TaskOutcome {
 /// Summary of a whole experiment run.
 #[derive(Debug, Clone, Serialize)]
 pub struct ExperimentSummary {
-    /// `Zenodo` record id of the dataset.
-    pub dataset_record_id: u64,
-    /// `DOI` of the dataset.
-    pub dataset_doi: String,
+    /// `Zenodo` record id of the dataset, or `None` for a local dataset.
+    pub dataset_record_id: Option<u64>,
+    /// `DOI` of the dataset, or `None` for a local dataset.
+    pub dataset_doi: Option<String>,
     /// Configuration the run used.
     pub config: ExperimentConfig,
     /// Files downloaded for the run.
@@ -649,8 +651,8 @@ pub async fn run_experiment(
 
     let spec = config.dataset.spec();
     let summary = ExperimentSummary {
-        dataset_record_id: spec.record_id,
-        dataset_doi: spec.doi.to_owned(),
+        dataset_record_id: spec.record_id(),
+        dataset_doi: spec.doi().map(str::to_owned),
         config: config.clone(),
         downloaded_files: inputs.downloaded_files,
         completed_tasks,
@@ -671,8 +673,8 @@ fn download_only_summary(
 ) -> ExperimentSummary {
     let spec = config.dataset.spec();
     ExperimentSummary {
-        dataset_record_id: spec.record_id,
-        dataset_doi: spec.doi.to_owned(),
+        dataset_record_id: spec.record_id(),
+        dataset_doi: spec.doi().map(str::to_owned),
         config: config.clone(),
         downloaded_files,
         completed_tasks: 0,
@@ -1455,6 +1457,7 @@ pub mod distributed {
             let slug = match config.dataset {
                 DatasetName::Npclassifier => "npclassifier",
                 DatasetName::Classyfire => "classyfire",
+                DatasetName::Chebi => "chebi",
             };
             format!("chemtax-{slug}")
         })
@@ -2368,7 +2371,7 @@ mod tests {
         );
 
         let summary = run_pipeline("smoke-npc-out", &data_dir, DatasetName::Npclassifier).await;
-        assert_eq!(summary.dataset_record_id, 19_701_295);
+        assert_eq!(summary.dataset_record_id, Some(19_701_295));
         for outcome in &summary.outcomes {
             assert!(NPC_HEADS.contains(&outcome_head(outcome)));
         }
@@ -2432,7 +2435,7 @@ mod tests {
         );
 
         let summary = run_pipeline("smoke-cf-out", &data_dir, DatasetName::Classyfire).await;
-        assert_eq!(summary.dataset_record_id, 20_472_700);
+        assert_eq!(summary.dataset_record_id, Some(20_472_700));
         let distinct: std::collections::HashSet<&str> =
             summary.outcomes.iter().map(outcome_head).collect();
         assert!(distinct.len() >= 2);
@@ -2974,7 +2977,7 @@ mod tests {
 
         let summary =
             run_pipeline(&format!("smoke-real-out-{record_id}"), &data_dir, dataset).await;
-        assert_eq!(summary.dataset_record_id, record_id);
+        assert_eq!(summary.dataset_record_id, Some(record_id));
 
         let _ = std::fs::remove_dir_all(&data_dir);
     }

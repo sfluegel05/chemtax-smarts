@@ -5,30 +5,64 @@ use std::time::Duration;
 use clap::ValueEnum;
 use indicatif::ProgressBar;
 use serde::Serialize;
-use zenodo_rs::{Auth, RecordId, ZenodoClient, ZenodoError};
+use zenodo_rs::{Auth, RecordId, ZenodoClient};
 
+use crate::experiment::ExperimentError;
 use crate::util::{progress_style, usize_to_u64};
 
-/// One published dataset: its `Zenodo` record and the files to fetch into the data
-/// directory. The loader only consumes `vocabulary.json` and the three parquet
-/// splits, so a spec lists exactly those plus whatever else the record ships.
+/// Where a dataset's files come from.
+pub enum DatasetSource {
+    /// A published `Zenodo` record whose files are downloaded on demand.
+    Zenodo {
+        /// `Zenodo` record id holding the dataset files.
+        record_id: u64,
+        /// `DOI` string for the published record.
+        doi: &'static str,
+    },
+    /// Files are provided locally in the data directory and never downloaded.
+    Local,
+}
+
+/// One dataset: where its files come from and the files to make available in the
+/// data directory. The loader only consumes `vocabulary.json` and the three
+/// parquet splits, so a spec lists exactly those plus whatever else it ships.
 pub struct DatasetSpec {
-    /// `Zenodo` record id holding the dataset files.
-    pub record_id: u64,
-    /// `DOI` string for the published record.
-    pub doi: &'static str,
-    /// File keys to download from the record.
+    /// Where the dataset's files come from.
+    pub source: DatasetSource,
+    /// File keys to download from the record, or to require locally.
     pub files: &'static [&'static str],
     /// Head names the dataset's `vocabulary.json` is expected to declare. The
     /// loader checks the loaded vocabulary against these to catch a `--data-dir`
-    /// that points at a different dataset (both datasets share file names).
+    /// that points at a different dataset (datasets can share file names).
     pub heads: &'static [&'static str],
+}
+
+impl DatasetSpec {
+    /// `Zenodo` record id, or `None` for a local dataset.
+    #[must_use]
+    pub const fn record_id(&self) -> Option<u64> {
+        match &self.source {
+            DatasetSource::Zenodo { record_id, .. } => Some(*record_id),
+            DatasetSource::Local => None,
+        }
+    }
+
+    /// `DOI` of the published record, or `None` for a local dataset.
+    #[must_use]
+    pub const fn doi(&self) -> Option<&'static str> {
+        match &self.source {
+            DatasetSource::Zenodo { doi, .. } => Some(*doi),
+            DatasetSource::Local => None,
+        }
+    }
 }
 
 /// The 3-head `NPClassifier` distilled teacher splits.
 pub const NPCLASSIFIER_DATASET: DatasetSpec = DatasetSpec {
-    record_id: 19_701_295,
-    doi: "10.5281/zenodo.19701295",
+    source: DatasetSource::Zenodo {
+        record_id: 19_701_295,
+        doi: "10.5281/zenodo.19701295",
+    },
     files: &[
         "README.md",
         "LICENSE",
@@ -55,8 +89,10 @@ pub const NPCLASSIFIER_DATASET: DatasetSpec = DatasetSpec {
 /// "InChIKey-Deduplicated ClassyFire/ChemOnt Label Collection". The record also
 /// ships the raw source files. The loader downloads only the four artifacts below.
 pub const CLASSYFIRE_DATASET: DatasetSpec = DatasetSpec {
-    record_id: 20_472_700,
-    doi: "10.5281/zenodo.20472700",
+    source: DatasetSource::Zenodo {
+        record_id: 20_472_700,
+        doi: "10.5281/zenodo.20472700",
+    },
     files: &[
         "vocabulary.json",
         "train.parquet",
@@ -76,7 +112,21 @@ pub const CLASSYFIRE_DATASET: DatasetSpec = DatasetSpec {
     ],
 };
 
-/// Which published dataset a run uses.
+/// The single-head `ChEBI` ontology membership dataset. Local only: there is no
+/// `Zenodo` record, so the files must be generated in `--data-dir` first by
+/// running `scripts/convert_chebi.py`. One head, `chebi`, holds every `ChEBI` class.
+pub const CHEBI_DATASET: DatasetSpec = DatasetSpec {
+    source: DatasetSource::Local,
+    files: &[
+        "vocabulary.json",
+        "train.parquet",
+        "validation.parquet",
+        "test.parquet",
+    ],
+    heads: &["chebi"],
+};
+
+/// Which dataset a run uses.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DatasetName {
@@ -84,15 +134,18 @@ pub enum DatasetName {
     Npclassifier,
     /// The `ClassyFire` (`ChemOnt`) dataset.
     Classyfire,
+    /// The local `ChEBI` ontology membership dataset.
+    Chebi,
 }
 
 impl DatasetName {
-    /// Registry entry (record id, `DOI`, file list) for this dataset.
+    /// Registry entry (source, file list, heads) for this dataset.
     #[must_use]
     pub const fn spec(self) -> &'static DatasetSpec {
         match self {
             Self::Npclassifier => &NPCLASSIFIER_DATASET,
             Self::Classyfire => &CLASSYFIRE_DATASET,
+            Self::Chebi => &CHEBI_DATASET,
         }
     }
 }
@@ -120,18 +173,65 @@ pub fn missing_dataset_files(data_dir: &Path, spec: &DatasetSpec) -> Vec<&'stati
         .collect()
 }
 
-/// Download the dataset's split files into `data_dir`.
+/// Make the dataset's files available in `data_dir`.
+///
+/// `Zenodo` datasets are downloaded (skipping files already present). `Local`
+/// datasets are not fetched; their files must already exist in `data_dir`.
 ///
 /// # Errors
 ///
-/// Returns an error if the dataset directory cannot be created, the Zenodo
-/// client cannot be initialized, or any required file cannot be downloaded and
-/// atomically moved into place.
+/// Returns an error if the dataset directory cannot be created, a local
+/// dataset's files are missing, the Zenodo client cannot be initialized, or any
+/// required file cannot be downloaded and atomically moved into place.
 pub async fn ensure_dataset(
     data_dir: &Path,
     spec: &DatasetSpec,
-) -> Result<Vec<DownloadedDatasetFile>, ZenodoError> {
+) -> Result<Vec<DownloadedDatasetFile>, ExperimentError> {
     fs::create_dir_all(data_dir)?;
+    match spec.source {
+        DatasetSource::Local => ensure_local_dataset(data_dir, spec),
+        DatasetSource::Zenodo { record_id, .. } => {
+            ensure_zenodo_dataset(data_dir, spec, record_id).await
+        }
+    }
+}
+
+/// Verify a local dataset's files are present, returning them all as skipped.
+///
+/// # Errors
+///
+/// Returns an error listing any `spec.files` entry absent from `data_dir`.
+fn ensure_local_dataset(
+    data_dir: &Path,
+    spec: &DatasetSpec,
+) -> Result<Vec<DownloadedDatasetFile>, ExperimentError> {
+    let missing = missing_dataset_files(data_dir, spec);
+    if !missing.is_empty() {
+        return Err(ExperimentError::InvalidDataset(format!(
+            "local dataset is missing {} file(s) in {}: {}. Generate them first (for the ChEBI dataset run scripts/convert_chebi.py).",
+            missing.len(),
+            data_dir.display(),
+            missing.join(", "),
+        )));
+    }
+    Ok(spec
+        .files
+        .iter()
+        .map(|key| record_file(key, data_dir.join(key), 0, true))
+        .collect())
+}
+
+/// Download a Zenodo dataset's files into `data_dir`, skipping any already there.
+///
+/// # Errors
+///
+/// Returns an error if the Zenodo client cannot be initialized or any required
+/// file cannot be downloaded and atomically moved into place.
+async fn ensure_zenodo_dataset(
+    data_dir: &Path,
+    spec: &DatasetSpec,
+    record_id: u64,
+) -> Result<Vec<DownloadedDatasetFile>, ExperimentError> {
     let client = ZenodoClient::builder(Auth::new(
         std::env::var(Auth::TOKEN_ENV_VAR).unwrap_or_default(),
     ))
@@ -159,7 +259,7 @@ pub async fn ensure_dataset(
             fs::remove_file(&part_path)?;
         }
         let resolved = client
-            .download_record_file_by_key_to_path(RecordId(spec.record_id), key, &part_path)
+            .download_record_file_by_key_to_path(RecordId(record_id), key, &part_path)
             .await?;
         fs::rename(&part_path, &final_path)?;
         downloaded_count += 1;

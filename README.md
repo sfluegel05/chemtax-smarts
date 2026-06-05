@@ -20,7 +20,20 @@ RUSTFLAGS="-C target-cpu=native" cargo run --release -- \
 # ClassyFire / ChemOnt (Zenodo 20472700)
 RUSTFLAGS="-C target-cpu=native" cargo run --release -- \
   --dataset classyfire --data-dir data/classyfire --output-dir artifacts-classyfire
+
+# ChEBI (local, not on Zenodo): generate the split files first, then run
+python scripts/convert_chebi.py --data-dir data/chebi
+RUSTFLAGS="-C target-cpu=native" cargo run --release -- \
+  --dataset chebi --data-dir data/chebi --output-dir artifacts-chebi
 ```
+
+`chebi` is a local dataset with no Zenodo record: it is built from the files in
+`data/chebi/` (`classes.txt`, `splits_chebi248.csv`, `data.pkl`) by
+`scripts/convert_chebi.py`, which emits `vocabulary.json` and the three split
+parquets in the schema the loader reads. It has a single head, `chebi`, holding
+all `ChEBI` classes. The run aborts with a message telling you to run
+`scripts/convert_chebi.py` if those generated files are absent. The converter
+needs `pandas`, `rdkit`, and `pyarrow`.
 
 Give each dataset its own `--data-dir` and `--output-dir`. Both datasets use the same file names, so a shared `--data-dir` would load whichever dataset's files are already there. The run aborts if the directory's `vocabulary.json` heads do not match `--dataset`. Both also declare `class` and `superclass` heads, so a shared `--output-dir` would make a resumed run skip the other dataset's labels.
 

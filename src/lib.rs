@@ -14,8 +14,8 @@ mod test_support;
 
 pub use dataset::{DatasetSplit, LabelHead, Vocabulary};
 pub use download::{
-    CLASSYFIRE_DATASET, DatasetName, DatasetSpec, DownloadedDatasetFile, NPCLASSIFIER_DATASET,
-    ensure_dataset, missing_dataset_files,
+    CHEBI_DATASET, CLASSYFIRE_DATASET, DatasetName, DatasetSource, DatasetSpec,
+    DownloadedDatasetFile, NPCLASSIFIER_DATASET, ensure_dataset, missing_dataset_files,
 };
 pub use experiment::{
     ExperimentConfig, ExperimentError, ExperimentSummary, TaskLogEntry, TaskOutcome, run_experiment,
