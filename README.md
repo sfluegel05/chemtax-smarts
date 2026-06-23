@@ -6,7 +6,7 @@
 [![ClassyFire DOI](https://zenodo.org/badge/DOI/10.5281/zenodo.20472700.svg)](https://doi.org/10.5281/zenodo.20472700)
 [![License](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
-`chemtax-smarts` downloads a chemical-taxonomy dataset from Zenodo and evolves one-vs-rest SMARTS for every label of every classification head the dataset declares, with fixed GA defaults. The head set comes from the dataset's `vocabulary.json`, so the same run handles the 3-head `NPClassifier` splits (pathway, superclass, class) and the 9-head `ClassyFire` (`ChemOnt`) splits. The published train and validation splits are merged into one training pool, and the test split is held out for reporting.
+`chemtax-smarts` downloads a chemical-taxonomy dataset from Zenodo and evolves one-vs-rest SMARTS for every label of every classification head the dataset declares, with fixed GA defaults. The head set comes from the dataset's `vocabulary.json`, so the same run handles the 3-head `NPClassifier` splits (pathway, superclass, class) and the 9-head `ClassyFire` (`ChemOnt`) splits. The GA trains on the published `train` split, while the `validation` and `test` splits are held out and scored for reporting.
 
 ## Run
 
@@ -84,7 +84,9 @@ Labels with fewer than 10 training examples are filtered out by default. Overrid
 
 The default GA evaluates 512 SMARTS per generation for up to 300 generations, with early stopping after 30 stagnant generations.
 
-Results report both MCC and match coverage scores for the merged training pool and held-out test split.
+Results report, for the chosen SMARTS and every leaderboard candidate, the MCC, match coverage, F1 score, and the full confusion matrix (true/false positives and negatives) on each of the three splits: the training split the GA optimized and the held-out validation and test splits.
+
+> **Note:** earlier revisions merged the published `train` and `validation` splits into a single training pool and only held out `test`. The validation split is now held out instead: the GA trains on `train` alone, and `validation` is scored and logged alongside `test` as a second held-out set. This applies to all datasets, so training pools (and therefore evolved classifiers) are smaller than in those earlier runs.
 
 Generated SMARTS are restricted to the conservative PubChem-compatible subset provided by `smarts-evolution`.
 

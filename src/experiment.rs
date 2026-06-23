@@ -19,7 +19,7 @@ use zenodo_rs::ZenodoError;
 
 use crate::dataset::{DatasetSplit, FoldSelectionCounts, LabelHead, Vocabulary};
 use crate::download::{DatasetName, DownloadedDatasetFile, ensure_dataset};
-use crate::util::{progress_style, usize_to_u64};
+use crate::util::{progress_style, u64_to_f64, usize_to_u64};
 
 const ALL_POSITIVES_PER_LABEL: usize = usize::MAX;
 
@@ -326,21 +326,38 @@ pub struct SplitCounts {
     pub negatives: usize,
 }
 
-/// Scores for one candidate `SMARTS` on both splits.
+/// Scored performance of one `SMARTS` pattern on a single split.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SplitMetrics {
+    /// Matthews correlation coefficient.
+    pub mcc: f64,
+    /// Fraction of matched positives, averaged over positives.
+    pub coverage_score: f64,
+    /// F1 score derived from the confusion matrix.
+    pub f1: f64,
+    /// True positives: matched rows that carry the label.
+    pub true_positives: u64,
+    /// False positives: matched rows that do not carry the label.
+    pub false_positives: u64,
+    /// True negatives: unmatched rows that do not carry the label.
+    pub true_negatives: u64,
+    /// False negatives: unmatched rows that carry the label.
+    pub false_negatives: u64,
+}
+
+/// Scores for one candidate `SMARTS` on the training, validation, and test splits.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CandidateScore {
     /// The candidate `SMARTS` pattern.
     pub smarts: String,
     /// Length of the `SMARTS` pattern.
     pub smarts_len: usize,
-    /// Matthews correlation coefficient on the training split.
-    pub training_mcc: f64,
-    /// Coverage metric on the training split.
-    pub training_coverage_score: f64,
-    /// Matthews correlation coefficient on the test split.
-    pub test_mcc: f64,
-    /// Coverage metric on the test split.
-    pub test_coverage_score: f64,
+    /// Metrics on the training split (the split the GA optimized).
+    pub training: SplitMetrics,
+    /// Metrics on the held-out validation split.
+    pub validation: SplitMetrics,
+    /// Metrics on the held-out test split.
+    pub test: SplitMetrics,
 }
 
 /// Outcome of a label whose evolution finished.
@@ -356,26 +373,20 @@ pub struct CompletedTaskReport {
     pub generations: u64,
     /// Sampled counts for the training split.
     pub training_counts: SplitCounts,
+    /// Sampled counts for the held-out validation split.
+    pub validation_counts: SplitCounts,
     /// Sampled counts for the test split.
     pub test_counts: SplitCounts,
-    /// Best training individual's `SMARTS`.
-    pub training_best_smarts: String,
-    /// Best training individual's Matthews correlation coefficient.
-    pub training_best_mcc: f64,
-    /// Best training individual's coverage metric.
-    pub training_best_coverage_score: f64,
     /// Chosen candidate's `SMARTS`.
     pub selected_smarts: String,
     /// Length of the chosen candidate's `SMARTS`.
     pub selected_smarts_len: usize,
-    /// Chosen candidate's training Matthews correlation coefficient.
-    pub selected_training_mcc: f64,
-    /// Chosen candidate's training coverage metric.
-    pub selected_training_coverage_score: f64,
-    /// Chosen candidate's test Matthews correlation coefficient.
-    pub selected_test_mcc: f64,
-    /// Chosen candidate's test coverage metric.
-    pub selected_test_coverage_score: f64,
+    /// Chosen candidate's metrics on the training split.
+    pub selected_training: SplitMetrics,
+    /// Chosen candidate's metrics on the held-out validation split.
+    pub selected_validation: SplitMetrics,
+    /// Chosen candidate's metrics on the held-out test split.
+    pub selected_test: SplitMetrics,
     /// All scored leaderboard candidates.
     pub candidates: Vec<CandidateScore>,
 }
@@ -393,24 +404,31 @@ pub struct SkippedTaskReport {
     pub reason: String,
     /// Sampled counts for the training split.
     pub training_counts: SplitCounts,
+    /// Sampled counts for the held-out validation split.
+    pub validation_counts: SplitCounts,
     /// Sampled counts for the test split.
     pub test_counts: SplitCounts,
 }
 
 /// One line of the results log, serialized as `JSON`.
+///
+/// The completed report is boxed because it is much larger than a skipped one;
+/// `serde` flattens the `Box` away, so the on-disk `JSON` is unchanged.
 #[derive(Debug, Clone, Serialize)]
 pub enum TaskLogEntry {
     /// A finished label.
-    Completed(CompletedTaskReport),
+    Completed(Box<CompletedTaskReport>),
     /// A skipped label.
     Skipped(SkippedTaskReport),
 }
 
 /// Result of running a single label task.
+///
+/// The completed report is boxed for the same reason as [`TaskLogEntry`].
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum TaskOutcome {
     /// A finished label.
-    Completed(CompletedTaskReport),
+    Completed(Box<CompletedTaskReport>),
     /// A skipped label.
     Skipped(SkippedTaskReport),
 }
@@ -442,6 +460,7 @@ struct LoadedInputs {
     downloaded_files: Vec<DownloadedDatasetFile>,
     vocabulary: Vocabulary,
     training: DatasetSplit,
+    validation: DatasetSplit,
     test: DatasetSplit,
 }
 
@@ -542,12 +561,18 @@ impl ExperimentProgress {
         }
     }
 
-    fn start_task(&self, task_name: &str, training_len: usize, test_len: usize) {
+    fn start_task(
+        &self,
+        task_name: &str,
+        training_len: usize,
+        validation_len: usize,
+        test_len: usize,
+    ) {
         self.overall_bar.set_message(task_name.to_owned());
         self.task_bar.set_length(1);
         self.task_bar.set_position(0);
         self.task_bar.set_message(format!(
-            "{task_name} | preparing sampled task sets | training={training_len} test={test_len}"
+            "{task_name} | preparing sampled task sets | training={training_len} validation={validation_len} test={test_len}"
         ));
         self.task_bar.tick();
     }
@@ -567,15 +592,17 @@ impl ExperimentProgress {
 
     fn log_done(&self, report: &CompletedTaskReport) {
         self.log_line(format!(
-            "[done] {}:{}:{} | selected={} | training_mcc={:.4} training_coverage={:.4} test_mcc={:.4} test_coverage={:.4}",
+            "[done] {}:{}:{} | selected={} | training_mcc={:.4} training_f1={:.4} validation_mcc={:.4} validation_f1={:.4} test_mcc={:.4} test_f1={:.4}",
             report.head,
             report.label_id,
             report.label_name,
             report.selected_smarts,
-            report.selected_training_mcc,
-            report.selected_training_coverage_score,
-            report.selected_test_mcc,
-            report.selected_test_coverage_score
+            report.selected_training.mcc,
+            report.selected_training.f1,
+            report.selected_validation.mcc,
+            report.selected_validation.f1,
+            report.selected_test.mcc,
+            report.selected_test.f1
         ));
         self.overall_bar.inc(1);
     }
@@ -603,6 +630,7 @@ struct TaskRunContext<'a> {
 #[derive(Debug, Clone)]
 struct TaskSplitCounts {
     training: SplitCounts,
+    validation: SplitCounts,
     test: SplitCounts,
 }
 
@@ -691,9 +719,12 @@ async fn load_inputs(config: &ExperimentConfig) -> Result<LoadedInputs, Experime
     let vocabulary = loading_progress.load_vocabulary(&config.data_dir.join("vocabulary.json"))?;
     check_dataset_matches(config, &vocabulary)?;
     let head_names = vocabulary.head_names();
-    let train = loading_progress.load_split(
+    // The validation split is held out for reporting alongside test; only the
+    // train split feeds the GA. (Earlier revisions merged train + validation
+    // into the training pool — see README for why this changed.)
+    let training = loading_progress.load_split(
         &config.data_dir.join("train.parquet"),
-        "train",
+        "training",
         &head_names,
     )?;
     let validation = loading_progress.load_split(
@@ -701,7 +732,6 @@ async fn load_inputs(config: &ExperimentConfig) -> Result<LoadedInputs, Experime
         "validation",
         &head_names,
     )?;
-    let training = DatasetSplit::concatenate("training", vec![train, validation]);
     let test =
         loading_progress.load_split(&config.data_dir.join("test.parquet"), "test", &head_names)?;
     loading_progress.finish();
@@ -709,6 +739,7 @@ async fn load_inputs(config: &ExperimentConfig) -> Result<LoadedInputs, Experime
         downloaded_files,
         vocabulary,
         training,
+        validation,
         test,
     })
 }
@@ -911,6 +942,7 @@ fn skipped_report(
         label_name: task.label_name.clone(),
         reason,
         training_counts: counts.training,
+        validation_counts: counts.validation,
         test_counts: counts.test,
     }
 }
@@ -927,7 +959,12 @@ fn run_label_task(
         inputs,
     } = task_context;
     let task_name = task.task_name();
-    progress.start_task(&task_name, inputs.training.len(), inputs.test.len());
+    progress.start_task(
+        &task_name,
+        inputs.training.len(),
+        inputs.validation.len(),
+        inputs.test.len(),
+    );
 
     let counts = sampled_counts_for_task(
         task_context,
@@ -951,6 +988,9 @@ fn run_label_task(
         config.negatives_per_label(),
         &progress.task_bar,
     )?;
+    // Keep a copy of the exact sampled fold the GA optimizes so the reported
+    // training metrics (including the confusion matrix) match the GA's view.
+    let training_evaluator = SplitEvaluator::new(training_fold.fold.clone());
     let Some(result) = evolve_fold_with_progress(
         &task_name,
         training_fold.fold,
@@ -969,18 +1009,32 @@ fn run_label_task(
         return Ok(TaskOutcome::Skipped(skipped));
     };
 
-    let test_evaluator =
-        build_test_evaluator(task_context, task.head, &task.head_name, task.label_id)?;
+    let validation_evaluator = build_split_evaluator(
+        task_context,
+        &inputs.validation,
+        task.head,
+        &task.head_name,
+        task.label_id,
+    )?;
+    let test_evaluator = build_split_evaluator(
+        task_context,
+        &inputs.test,
+        task.head,
+        &task.head_name,
+        task.label_id,
+    )?;
+    let evaluators = SplitEvaluators {
+        training: &training_evaluator,
+        validation: &validation_evaluator,
+        test: &test_evaluator,
+    };
     let candidates = evaluate_candidates(
         &task_name,
         result.leaders(),
-        &test_evaluator,
+        &evaluators,
         task_context.progress,
     )?;
-    let selected = select_candidate(&task_name, &result, &test_evaluator)?;
-    let selected_training_mcc = selected.training_mcc;
-    let selected_training_coverage_score = selected.training_coverage_score;
-    let selected_test_coverage_score = selected.test_coverage_score;
+    let selected = select_candidate(&task_name, &result, &evaluators)?;
 
     let report = CompletedTaskReport {
         head: task.head_name.clone(),
@@ -988,21 +1042,18 @@ fn run_label_task(
         label_name: task.label_name.clone(),
         generations: result.generations(),
         training_counts: counts.training,
+        validation_counts: counts.validation,
         test_counts: counts.test,
-        training_best_smarts: result.best_smarts().to_owned(),
-        training_best_mcc: result.best_mcc(),
-        training_best_coverage_score: result.best_coverage_score(),
         selected_smarts: selected.smarts.clone(),
         selected_smarts_len: selected.smarts_len,
-        selected_training_mcc,
-        selected_training_coverage_score,
-        selected_test_mcc: selected.test_mcc,
-        selected_test_coverage_score,
+        selected_training: selected.training.clone(),
+        selected_validation: selected.validation.clone(),
+        selected_test: selected.test.clone(),
         candidates,
     };
     progress.log_done(&report);
 
-    Ok(TaskOutcome::Completed(report))
+    Ok(TaskOutcome::Completed(Box::new(report)))
 }
 
 fn sorted_task_plan(
@@ -1091,6 +1142,14 @@ fn sampled_counts_for_task(
             head_name,
             label_id,
         ),
+        validation: sampled_counts_from_split(
+            task_context,
+            task_name,
+            &inputs.validation,
+            head,
+            head_name,
+            label_id,
+        ),
         test: sampled_counts_from_split(
             task_context,
             task_name,
@@ -1129,15 +1188,40 @@ fn sampled_counts_from_split(
     counts_from_selection_counts(counts)
 }
 
-fn build_test_evaluator(
+/// A single-fold evaluator paired with the fold it scores, so a `SMARTS`
+/// pattern can be scored and its per-sample confusion matrix recovered from the
+/// evaluation phenotype.
+struct SplitEvaluator {
+    evaluator: SmartsEvaluator,
+    fold: FoldData,
+}
+
+impl SplitEvaluator {
+    /// Wrap a prepared fold, building the evaluator over a clone so the original
+    /// fold remains available for confusion-matrix recovery.
+    fn new(fold: FoldData) -> Self {
+        let evaluator = SmartsEvaluator::new(vec![fold.clone()]);
+        Self { evaluator, fold }
+    }
+}
+
+/// The three split evaluators a label's candidates are scored against.
+struct SplitEvaluators<'a> {
+    training: &'a SplitEvaluator,
+    validation: &'a SplitEvaluator,
+    test: &'a SplitEvaluator,
+}
+
+fn build_split_evaluator(
     task_context: &TaskRunContext<'_>,
+    split: &DatasetSplit,
     head: LabelHead,
     head_name: &str,
     label_id: u16,
-) -> Result<SmartsEvaluator, ExperimentError> {
+) -> Result<SplitEvaluator, ExperimentError> {
     let config = task_context.config;
     let progress = &task_context.progress.task_bar;
-    let test_fold = task_context.inputs.test.build_sampled_fold_with_progress(
+    let fold = split.build_sampled_fold_with_progress(
         head,
         head_name,
         label_id,
@@ -1145,7 +1229,7 @@ fn build_test_evaluator(
         config.negatives_per_label(),
         progress,
     )?;
-    Ok(SmartsEvaluator::new(vec![test_fold.fold]))
+    Ok(SplitEvaluator::new(fold.fold))
 }
 
 /// Evolve one label's training fold.
@@ -1289,7 +1373,7 @@ fn total_task_count(config: &ExperimentConfig, vocabulary: &Vocabulary) -> usize
 fn evaluate_candidates(
     task_id: &str,
     leaders: &[RankedSmarts],
-    test_evaluator: &SmartsEvaluator,
+    evaluators: &SplitEvaluators<'_>,
     progress: &ExperimentProgress,
 ) -> Result<Vec<CandidateScore>, ExperimentError> {
     let mut candidates = Vec::with_capacity(leaders.len());
@@ -1302,93 +1386,137 @@ fn evaluate_candidates(
     let mut completed_steps = 0usize;
     for leader in leaders {
         progress.task_bar.set_message(format!(
-            "{task_id} | scoring test | {}/{}",
+            "{task_id} | scoring train/validation/test | {}/{}",
             completed_steps,
             total_steps.max(1)
         ));
-        let test_score = evaluate_smarts(task_id, leader.smarts(), test_evaluator)?;
+        let candidate = candidate_score(task_id, leader.smarts(), leader.smarts_len(), evaluators)?;
         completed_steps += 1;
         progress
             .task_bar
             .set_position(usize_to_u64(completed_steps));
-        candidates.push(candidate_score(
-            leader.smarts(),
-            leader.smarts_len(),
-            leader.mcc(),
-            leader.coverage_score(),
-            &test_score,
-        ));
+        candidates.push(candidate);
     }
     candidates.sort_by(compare_candidates);
     Ok(candidates)
 }
 
 fn candidate_score(
+    task_id: &str,
     smarts: &str,
     smarts_len: usize,
-    training_mcc: f64,
-    training_coverage_score: f64,
-    test_score: &EvaluationScore,
-) -> CandidateScore {
-    CandidateScore {
+    evaluators: &SplitEvaluators<'_>,
+) -> Result<CandidateScore, ExperimentError> {
+    Ok(CandidateScore {
         smarts: smarts.to_owned(),
         smarts_len,
-        training_mcc,
-        training_coverage_score,
-        test_mcc: test_score.mcc,
-        test_coverage_score: test_score.coverage_score,
-    }
+        training: split_metrics(task_id, smarts, evaluators.training)?,
+        validation: split_metrics(task_id, smarts, evaluators.validation)?,
+        test: split_metrics(task_id, smarts, evaluators.test)?,
+    })
 }
 
 fn select_candidate(
     task_id: &str,
     result: &smarts_evolution::TaskResult,
-    test_evaluator: &SmartsEvaluator,
+    evaluators: &SplitEvaluators<'_>,
 ) -> Result<CandidateScore, ExperimentError> {
-    let test_score = evaluate_smarts(task_id, result.best_smarts(), test_evaluator)?;
-    Ok(candidate_score(
+    candidate_score(
+        task_id,
         result.best_smarts(),
         result.best_smarts_len(),
-        result.best_mcc(),
-        result.best_coverage_score(),
-        &test_score,
-    ))
+        evaluators,
+    )
 }
 
 fn compare_candidates(left: &CandidateScore, right: &CandidateScore) -> Ordering {
     right
-        .training_mcc
-        .total_cmp(&left.training_mcc)
+        .training
+        .mcc
+        .total_cmp(&left.training.mcc)
         .then_with(|| {
             right
-                .training_coverage_score
-                .total_cmp(&left.training_coverage_score)
+                .training
+                .coverage_score
+                .total_cmp(&left.training.coverage_score)
         })
         .then_with(|| left.smarts_len.cmp(&right.smarts_len))
         .then_with(|| left.smarts.cmp(&right.smarts))
 }
 
-struct EvaluationScore {
-    mcc: f64,
-    coverage_score: f64,
-}
-
-fn evaluate_smarts(
+/// Score one `SMARTS` pattern on a single split, recovering the confusion matrix
+/// from the evaluation phenotype to derive the F1 score.
+fn split_metrics(
     task_id: &str,
     smarts: &str,
-    evaluator: &SmartsEvaluator,
-) -> Result<EvaluationScore, ExperimentError> {
+    split: &SplitEvaluator,
+) -> Result<SplitMetrics, ExperimentError> {
     let genome =
         SmartsGenome::from_smarts(smarts).map_err(|message| ExperimentError::InvalidSmarts {
             task_id: task_id.to_owned(),
             smarts: smarts.to_owned(),
             message,
         })?;
-    let evaluation = evaluator.evaluate(&genome);
-    Ok(EvaluationScore {
+    let evaluation = split.evaluator.evaluate(&genome);
+    let confusion = confusion_counts(&split.fold, evaluation.phenotype());
+    Ok(SplitMetrics {
         mcc: evaluation.fitness().mcc(),
         coverage_score: evaluation.coverage_score(),
+        f1: f1_from_counts(
+            confusion.true_positives,
+            confusion.false_positives,
+            confusion.false_negatives,
+        ),
+        true_positives: confusion.true_positives,
+        false_positives: confusion.false_positives,
+        true_negatives: confusion.true_negatives,
+        false_negatives: confusion.false_negatives,
     })
+}
+
+/// Confusion-matrix counts recovered for one fold from an evaluation phenotype.
+struct ConfusionCounts {
+    true_positives: u64,
+    false_positives: u64,
+    true_negatives: u64,
+    false_negatives: u64,
+}
+
+/// Reconstruct the confusion matrix for `fold` from an evaluation `phenotype`.
+///
+/// The phenotype is a bitset over the fold's samples in `samples()` order: bit
+/// `i` is set when the evaluated `SMARTS` matched `fold.samples()[i]`. This
+/// mirrors the layout `smarts-evolution` writes when scoring the fold.
+fn confusion_counts(fold: &FoldData, phenotype: &[u64]) -> ConfusionCounts {
+    let mut counts = ConfusionCounts {
+        true_positives: 0,
+        false_positives: 0,
+        true_negatives: 0,
+        false_negatives: 0,
+    };
+    for (index, sample) in fold.samples().iter().enumerate() {
+        let matched = phenotype
+            .get(index / 64)
+            .is_some_and(|word| word & (1u64 << (index % 64)) != 0);
+        match (matched, sample.is_positive()) {
+            (true, true) => counts.true_positives += 1,
+            (true, false) => counts.false_positives += 1,
+            (false, true) => counts.false_negatives += 1,
+            (false, false) => counts.true_negatives += 1,
+        }
+    }
+    counts
+}
+
+/// F1 score from confusion-matrix counts, returning `0.0` when the prediction
+/// and the label set are both empty (an undefined F1).
+fn f1_from_counts(true_positives: u64, false_positives: u64, false_negatives: u64) -> f64 {
+    let denominator = 2 * true_positives + false_positives + false_negatives;
+    if denominator == 0 {
+        0.0
+    } else {
+        u64_to_f64(2 * true_positives) / u64_to_f64(denominator)
+    }
 }
 
 fn append_json_line(path: &Path, value: &(impl Serialize + ?Sized)) -> Result<(), ExperimentError> {
@@ -1738,6 +1866,32 @@ mod tests {
         test_support::head_names(&NPC_HEADS)
     }
 
+    /// Build `SplitMetrics` with a given mcc and coverage; the confusion matrix
+    /// fields are irrelevant to the tests that use this and stay zeroed.
+    fn metrics(mcc: f64, coverage_score: f64) -> SplitMetrics {
+        SplitMetrics {
+            mcc,
+            coverage_score,
+            f1: 0.0,
+            true_positives: 0,
+            false_positives: 0,
+            true_negatives: 0,
+            false_negatives: 0,
+        }
+    }
+
+    fn perfect_metrics() -> SplitMetrics {
+        SplitMetrics {
+            mcc: 1.0,
+            coverage_score: 1.0,
+            f1: 1.0,
+            true_positives: 1,
+            false_positives: 0,
+            true_negatives: 1,
+            false_negatives: 0,
+        }
+    }
+
     fn baseline_config() -> ExperimentConfig {
         ExperimentConfig {
             dataset: DatasetName::Npclassifier,
@@ -1815,8 +1969,8 @@ mod tests {
         test_support::write_split_parquet(path, &NPC_HEADS, &generic);
     }
 
-    // Write vocabulary.json plus three split parquets, load them, and fold
-    // train+validation into a single "training" split.
+    // Write vocabulary.json plus three split parquets and load them. Validation
+    // is held out for reporting, so only the train split feeds training.
     fn build_inputs(
         root: &Path,
         vocabulary_json: &str,
@@ -1833,9 +1987,9 @@ mod tests {
 
         let vocabulary = ok(Vocabulary::load(&vocabulary_path));
         let heads = npc_head_names();
-        let train = ok(DatasetSplit::load(
+        let training = ok(DatasetSplit::load(
             &root.join("train.parquet"),
-            "train",
+            "training",
             &heads,
         ));
         let validation = ok(DatasetSplit::load(
@@ -1852,7 +2006,8 @@ mod tests {
         LoadedInputs {
             downloaded_files: Vec::new(),
             vocabulary,
-            training: DatasetSplit::concatenate("training", vec![train, validation]),
+            training,
+            validation,
             test,
         }
     }
@@ -1948,11 +2103,14 @@ mod tests {
         let inputs = build_inputs(
             &temp_dir,
             "{\n  \"pathway\": [],\n  \"superclass\": [],\n  \"class\": [\"rare\", \"kept\"]\n}\n",
+            // Training counts come from the train split only (validation is held
+            // out): "kept" has 3 positives, "rare" has 1.
             &[
                 ("CN", 1, vec![0]),
                 ("CCN", 2, vec![1]),
                 ("N", 3, vec![1]),
-                ("CCO", 4, vec![]),
+                ("CO", 4, vec![1]),
+                ("CCO", 9, vec![]),
             ],
             &[("CN", 5, vec![0]), ("CCN", 6, vec![1])],
             &[("CN", 7, vec![0]), ("CCN", 8, vec![1])],
@@ -2051,20 +2209,21 @@ mod tests {
                 positives: 1,
                 negatives: 1,
             },
+            validation_counts: SplitCounts {
+                rows: 2,
+                positives: 1,
+                negatives: 1,
+            },
             test_counts: SplitCounts {
                 rows: 2,
                 positives: 1,
                 negatives: 1,
             },
-            training_best_smarts: String::from("[#6]"),
-            training_best_mcc: 1.0,
-            training_best_coverage_score: 1.0,
             selected_smarts: String::from("[#6]"),
             selected_smarts_len: 4,
-            selected_training_mcc: 1.0,
-            selected_training_coverage_score: 1.0,
-            selected_test_mcc: 1.0,
-            selected_test_coverage_score: 1.0,
+            selected_training: perfect_metrics(),
+            selected_validation: perfect_metrics(),
+            selected_test: perfect_metrics(),
             candidates: Vec::new(),
         };
         let skipped = SkippedTaskReport {
@@ -2077,6 +2236,11 @@ mod tests {
                 positives: 0,
                 negatives: 1,
             },
+            validation_counts: SplitCounts {
+                rows: 1,
+                positives: 0,
+                negatives: 1,
+            },
             test_counts: SplitCounts {
                 rows: 1,
                 positives: 0,
@@ -2085,7 +2249,7 @@ mod tests {
         };
 
         let outcomes = vec![
-            TaskOutcome::Completed(completed),
+            TaskOutcome::Completed(Box::new(completed)),
             TaskOutcome::Skipped(skipped),
         ];
         assert_eq!(count_outcomes(&outcomes), (1, 1));
@@ -2117,26 +2281,23 @@ mod tests {
             CandidateScore {
                 smarts: String::from("[#6]~[#7]"),
                 smarts_len: 9,
-                training_mcc: 0.8,
-                training_coverage_score: 0.9,
-                test_mcc: 0.7,
-                test_coverage_score: 0.6,
+                training: metrics(0.8, 0.9),
+                validation: metrics(0.7, 0.6),
+                test: metrics(0.7, 0.6),
             },
             CandidateScore {
                 smarts: String::from("[#7]"),
                 smarts_len: 4,
-                training_mcc: 0.8,
-                training_coverage_score: 0.8,
-                test_mcc: 0.7,
-                test_coverage_score: 0.7,
+                training: metrics(0.8, 0.8),
+                validation: metrics(0.7, 0.7),
+                test: metrics(0.7, 0.7),
             },
             CandidateScore {
                 smarts: String::from("[#8]"),
                 smarts_len: 4,
-                training_mcc: 0.6,
-                training_coverage_score: 1.0,
-                test_mcc: 0.6,
-                test_coverage_score: 0.6,
+                training: metrics(0.6, 1.0),
+                validation: metrics(0.6, 0.6),
+                test: metrics(0.6, 0.6),
             },
         ];
         candidates.sort_by(compare_candidates);
@@ -2231,10 +2392,17 @@ mod tests {
         };
         assert_eq!(report.head, "class");
         assert_eq!(report.label_id, 0);
-        assert_eq!(report.training_counts.positives, 3);
+        // Training counts come from the train split only; validation is held out.
+        assert_eq!(report.training_counts.positives, 2);
+        assert_eq!(report.validation_counts.positives, 1);
         assert_eq!(report.test_counts.positives, 1);
         assert!(!report.selected_smarts.is_empty());
         assert!(!report.candidates.is_empty());
+        // The recovered confusion matrix must account for every sampled test row.
+        let test = &report.selected_test;
+        let confusion_total =
+            test.true_positives + test.false_positives + test.true_negatives + test.false_negatives;
+        assert_eq!(confusion_total, usize_to_u64(report.test_counts.rows));
 
         let _ = std::fs::remove_dir_all(temp_dir);
     }
@@ -2851,6 +3019,11 @@ mod tests {
                 label_name: format!("l{label_id}"),
                 reason: "test".to_owned(),
                 training_counts: SplitCounts {
+                    rows: 0,
+                    positives: 0,
+                    negatives: 0,
+                },
+                validation_counts: SplitCounts {
                     rows: 0,
                     positives: 0,
                     negatives: 0,
